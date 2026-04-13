@@ -1,8 +1,9 @@
 """
 Database page — manage everything related to your synced data:
-  - Connect to OneNote and choose which sections of "research计划" to sync
+  - Connect to OneNote (loads available section names, rarely needed after first time)
   - Add local folders / files
-  - Sync Now (delta sync — continues in the background even if you change pages)
+  - Sync Now (delta sync — section filter lives here, continues in background)
+  - Rebuild Search Index
   - View the full database tree
 """
 
@@ -30,8 +31,8 @@ st.title("🗂️ Database")
 # ---------------------------------------------------------------------------
 if "sections_loaded" not in st.session_state:
     st.session_state.sections_loaded = False
-if "sections_list"   not in st.session_state:
-    st.session_state.sections_list   = []
+if "sections_list" not in st.session_state:
+    st.session_state.sections_list = []
 
 cfg   = load_config()
 state = load_state()
@@ -60,13 +61,22 @@ if synced_count:
 st.divider()
 
 # ===========================================================================
-# SECTION 1 — research计划 Sections
+# SECTION 1 — OneNote Connection
+# Only used to authenticate and load the list of available section names.
+# After clicking once, section names are saved and this is rarely needed again.
 # ===========================================================================
-st.subheader(f'📓 OneNote Sections — "{TARGET_NOTEBOOK}"')
-st.caption(
-    "Select the sections you want to include in syncs. "
-    "Only the checked sections will be downloaded."
-)
+st.subheader("🔗 OneNote Connection")
+
+connected = bool(cfg.get("target_notebook_id"))
+if connected:
+    st.success(
+        f'Connected to **{cfg.get("target_notebook_name", TARGET_NOTEBOOK)}** '
+        f'— {len(cfg.get("section_names", {}))} sections loaded.'
+    )
+else:
+    st.info(
+        f'Not connected yet. Click below to sign in and load sections from "{TARGET_NOTEBOOK}".'
+    )
 
 if st.button("🔗 Connect / Refresh section list"):
     with st.spinner("Connecting to Microsoft… (check the terminal if a login code appears)"):
@@ -75,61 +85,22 @@ if st.button("🔗 Connect / Refresh section list"):
             st.session_state.sections_list   = sections
             st.session_state.sections_loaded = True
 
-            # Persist notebook ID + section names in config
             cfg["target_notebook_id"]   = notebook["id"]
             cfg["target_notebook_name"] = notebook["name"]
             cfg["section_names"]        = {s["id"]: s["name"] for s in sections}
 
-            # Keep only IDs that still exist
+            # Remove any stale IDs that no longer exist in the notebook
             existing_ids = {s["id"] for s in sections}
             cfg["selected_section_ids"] = [
                 sid for sid in cfg["selected_section_ids"] if sid in existing_ids
             ]
             save_config(cfg)
-            st.success(f"Found {len(sections)} sections in \"{notebook['name']}\".")
+            st.success(
+                f"Found {len(sections)} sections in \"{notebook['name']}\". "
+                "Choose which ones to sync in the Sync Now section below."
+            )
         except Exception as e:
             st.error(f"Connection failed: {e}")
-
-# Build display list from session (freshly loaded) or saved config
-if st.session_state.sections_loaded and st.session_state.sections_list:
-    sec_list = st.session_state.sections_list
-elif cfg["section_names"]:
-    sec_list = [{"id": k, "name": v} for k, v in cfg["section_names"].items()]
-else:
-    sec_list = []
-
-if sec_list:
-    # Select All / Deselect All buttons
-    col_all, col_none, _ = st.columns([1, 1, 5])
-    with col_all:
-        if st.button("✅ Select All"):
-            cfg["selected_section_ids"] = [s["id"] for s in sec_list]
-            save_config(cfg)
-            st.rerun()
-    with col_none:
-        if st.button("⬜ Deselect All"):
-            cfg["selected_section_ids"] = []
-            save_config(cfg)
-            st.rerun()
-
-    new_selected = []
-    for sec in sec_list:
-        sid     = sec["id"]
-        checked = st.checkbox(
-            sec["name"],
-            value=(sid in cfg["selected_section_ids"]),
-            key=f"sec_{sid}",
-        )
-        if checked:
-            new_selected.append(sid)
-
-    if new_selected != cfg["selected_section_ids"]:
-        cfg["selected_section_ids"] = new_selected
-        save_config(cfg)
-else:
-    st.info(
-        f'Click **Connect / Refresh section list** above to load sections from "{TARGET_NOTEBOOK}".'
-    )
 
 st.divider()
 
@@ -186,33 +157,75 @@ else:
 st.divider()
 
 # ===========================================================================
-# SECTION 3 — Sync Now (background)
+# SECTION 3 — Sync Now
+# The section checklist lives here — it is the persistent filter for every
+# future sync, from both this page and the chat sidebar.
 # ===========================================================================
 st.subheader("🔄 Sync Now")
 
 sync_status = get_status()
 
-is_first_sync = synced_count == 0
-if is_first_sync and not sync_status["running"]:
-    st.info(
-        "**First sync** — will download all selected sections in full. "
-        "Future syncs will only download what changed."
-    )
-elif not sync_status["running"]:
-    st.caption("Only new and changed notes will be downloaded. Unchanged notes are skipped.")
+# --- Section filter (always visible, saved permanently) ---
+# Build section list from session state or saved config
+if st.session_state.sections_loaded and st.session_state.sections_list:
+    sec_list = st.session_state.sections_list
+elif cfg.get("section_names"):
+    sec_list = [{"id": k, "name": v} for k, v in cfg["section_names"].items()]
+else:
+    sec_list = []
 
-# Show background sync progress if running
+if sec_list:
+    st.caption(
+        "Check the sections you want to sync. "
+        "This selection is remembered — every future **Sync Now** (here or in the sidebar) "
+        "will only sync the checked sections."
+    )
+    col_all, col_none, _ = st.columns([1, 1, 5])
+    with col_all:
+        if st.button("✅ Select All"):
+            cfg["selected_section_ids"] = [s["id"] for s in sec_list]
+            save_config(cfg)
+            st.rerun()
+    with col_none:
+        if st.button("⬜ Deselect All"):
+            cfg["selected_section_ids"] = []
+            save_config(cfg)
+            st.rerun()
+
+    new_selected = []
+    for sec in sec_list:
+        sid     = sec["id"]
+        checked = st.checkbox(
+            sec["name"],
+            value=(sid in cfg["selected_section_ids"]),
+            key=f"sec_{sid}",
+        )
+        if checked:
+            new_selected.append(sid)
+
+    if new_selected != cfg["selected_section_ids"]:
+        cfg["selected_section_ids"] = new_selected
+        save_config(cfg)
+
+elif cfg.get("target_notebook_id"):
+    st.info("Section list is empty — click **Connect / Refresh section list** above.")
+else:
+    st.info(
+        "Connect to OneNote first (section above) to load the list of sections to sync."
+    )
+
+st.write("")  # spacing before the sync button
+
+# --- Sync status display ---
 if sync_status["running"]:
     st.info("⏳ Sync is running in the background — you can safely navigate to other pages.")
     if sync_status["log"]:
         st.code("\n".join(sync_status["log"][-8:]))
     if st.button("🔄 Refresh status"):
         st.rerun()
-    # Auto-refresh while syncing
     time.sleep(2)
     st.rerun()
 
-# Show last result if available
 elif sync_status["result"]:
     r = sync_status["result"]
     col1, col2, col3, col4 = st.columns(4)
@@ -234,7 +247,7 @@ elif sync_status["error"]:
         clear_result()
         st.rerun()
 
-# Start sync button (only show when not running)
+# --- Sync Now button ---
 if not sync_status["running"]:
     sec_ids     = cfg.get("selected_section_ids", [])
     nb_id       = cfg.get("target_notebook_id")
@@ -245,10 +258,17 @@ if not sync_status["running"]:
     if loc_folders:
         sources.append("local_folder")
 
+    is_first_sync = synced_count == 0
+    if is_first_sync and sources:
+        st.info(
+            "**First sync** — will download all checked sections in full. "
+            "Future syncs will only download what changed."
+        )
+
     if st.button("🔄 Sync Now", use_container_width=True, type="primary"):
         if not sources:
             st.warning(
-                "Nothing selected. Choose sections above or add local folders first."
+                "Nothing to sync. Check at least one section above, or add a local folder."
             )
         else:
             started = start_sync(
@@ -265,20 +285,20 @@ if not sync_status["running"]:
 st.divider()
 
 # ===========================================================================
-# SECTION 3b — Rebuild Search Index
+# SECTION 4 — Rebuild Search Index
 # ===========================================================================
 st.subheader("🔧 Rebuild Search Index")
 st.caption(
-    "Use this after the app is updated (new embedding model, metadata enrichment, etc.). "
-    "It clears the local database and sync state so the next Sync Now re-downloads "
-    "and re-indexes everything from scratch with the latest settings."
+    "Use this after app updates (new embedding model, metadata changes, etc.). "
+    "Clears the local database and sync state — the next Sync Now re-downloads "
+    "and re-indexes everything from scratch."
 )
 
 if not sync_status["running"]:
     with st.expander("⚠️ Rebuild — click to expand"):
         st.warning(
-            "This will **delete all indexed data** from the local database and reset "
-            "the sync history. The next Sync Now will re-download all selected sections."
+            "This will **delete all indexed data** and reset sync history. "
+            "The next Sync Now will re-download all checked sections."
         )
         if st.button("🗑️ Clear database and reset sync state", type="secondary"):
             store.rebuild_index()
@@ -293,12 +313,12 @@ else:
 st.divider()
 
 # ===========================================================================
-# SECTION 4 — Database Tree
+# SECTION 5 — Database Tree
 # ===========================================================================
 st.subheader("📂 Current Database Contents")
 
+
 def _parse_date(iso_str):
-    """Parse an ISO datetime string; return a datetime or datetime.min on failure."""
     for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ",
                 "%Y-%m-%dT%H:%M:%S+00:00", "%Y-%m-%d"):
         try:
@@ -314,7 +334,7 @@ MONTH_NAMES = [
 ]
 
 if total_chunks == 0:
-    st.info("The database is empty. Select sections above and click Sync Now.")
+    st.info("The database is empty. Check sections above and click Sync Now.")
 else:
     source_icons = {"onenote": "📓", "local_folder": "📁"}
 
@@ -329,8 +349,7 @@ else:
             for sec_name, sec_data in sorted(sections.items()):
                 icon = source_icons.get(sec_data["source"], "📄")
 
-                # Group pages by year → month using created_at
-                by_year = {}   # {year_int: {month_int: [(title, created_at)]}}
+                by_year = {}
                 for title, ca in sec_data["pages"].items():
                     dt = _parse_date(ca) if ca else datetime.min
                     yr = dt.year  if dt != datetime.min else 0
