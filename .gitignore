@@ -1,5 +1,16 @@
+# Secrets and credentials
 secrets/
+*.json
+.env
+.env.local
+
+# Google credentials
+*credentials*.json
+*service-account*.json
+
+# Database
 database/chroma_db/
+
+# Python
 __pycache__/
 *.pyc
-.env
