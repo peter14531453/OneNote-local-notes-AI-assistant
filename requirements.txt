@@ -1,0 +1,12 @@
+streamlit
+chromadb
+sentence-transformers
+msal
+requests
+google-cloud-aiplatform
+google-auth
+python-docx
+PyMuPDF
+beautifulsoup4
+lxml
+schedule
