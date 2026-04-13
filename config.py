@@ -7,43 +7,44 @@ MICROSOFT_SCOPES = [
     "Notes.Read.All",
     "Files.Read.All",
     "User.Read",
-    "offline_access",
 ]
 
 # ---------------------------------------------------------------
 # Google Vertex AI
 # ---------------------------------------------------------------
-GOOGLE_PROJECT_ID  = "openclaw-bot-492718"
-GOOGLE_LOCATION    = "us-central1"
-GOOGLE_MODEL = "gemini-2.5-flash-preview-04-17"   # default model
+GOOGLE_PROJECT_ID = "openclaw-bot-492718"
+GOOGLE_LOCATION   = "us-central1"
+DEFAULT_MODEL     = "gemini-3.1-pro-preview"
 
-# All models available in the UI switcher — add new ones here as Google releases them.
+# All models available in the UI switcher.
+# Use stable Vertex AI model IDs (no date-suffix preview IDs).
 AVAILABLE_MODELS = {
-    "Gemini 2.5 Flash (default)": "gemini-2.5-flash-preview-04-17",
-    "Gemini 2.5 Pro":             "gemini-2.5-pro-preview-03-25",
-    "Gemini 3 Flash":             "gemini-3-flash-preview",
-    "Gemini 3.1 Pro":             "gemini-3.1-pro-preview",
+    "Gemini 3.1 Pro Preview (default)": "gemini-3.1-pro-preview",
+    "Gemini 3 Flash Preview":           "gemini-3-flash-preview",
+    "Gemini 2.5 Pro":                   "gemini-2.5-pro",
+    "Gemini 2.5 Flash":                 "gemini-2.5-flash",
 }
 
-# Fallback chain — if the selected model fails, the system tries each model
-# in this order until one succeeds. Always ends with the most reliable model.
+# Fallback chain — tries each in order until one succeeds.
 MODEL_FALLBACK_CHAIN = [
     "gemini-3.1-pro-preview",
     "gemini-3-flash-preview",
-    "gemini-2.5-pro-preview-03-25",
-    "gemini-2.5-flash-preview-04-17",
-    "gemini-1.5-flash-001",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
 ]
 
-# Path to your service account JSON key file
-# Place the file you downloaded from Google Cloud here:
-SERVICE_ACCOUNT_FILE = "secrets/service_account.json"
+import os as _os
+_BASE = _os.path.dirname(_os.path.abspath(__file__))   # project root, always correct
+
+# Service account JSON downloaded from Google Cloud IAM.
+SERVICE_ACCOUNT_FILE = _os.path.join(_BASE, "secrets", "service_account.json")
 
 # ---------------------------------------------------------------
-# Local storage paths
+# Local storage paths — absolute so the app finds them regardless of
+# which folder you launch it from.
 # ---------------------------------------------------------------
-CHROMA_DB_PATH  = "database/chroma_db"
-TOKEN_CACHE_FILE = "secrets/token_cache.json"
+CHROMA_DB_PATH   = _os.path.join(_BASE, "database", "chroma_db")
+TOKEN_CACHE_FILE = _os.path.join(_BASE, "secrets", "token_cache.json")
 
 # ---------------------------------------------------------------
 # Text chunking settings

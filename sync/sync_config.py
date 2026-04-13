@@ -1,31 +1,24 @@
 """
-Sync configuration — saves and loads the user's notebook selection and auto-sync schedule.
-
-Stored as a JSON file in secrets/sync_config.json (gitignored).
+Sync configuration — saves the user's notebook selections and local folder list.
+Stored in secrets/sync_config.json (gitignored).
 """
 
 import json
 import os
 
-CONFIG_FILE = "secrets/sync_config.json"
+import os as _os
+_BASE       = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+CONFIG_FILE = _os.path.join(_BASE, "secrets", "sync_config.json")
 
 _DEFAULTS = {
-    # List of OneNote notebook IDs the user has chosen to sync
     "selected_notebook_ids": [],
-
-    # Subset of selected_notebook_ids that should auto-sync on schedule
-    "auto_sync_notebook_ids": [],
-
-    # Human-readable names keyed by notebook ID (for display without re-fetching)
-    "notebook_names": {},
-
-    # Auto-sync schedule
-    "schedule": {
-        "frequency": "daily",          # "daily" | "weekly" | "monthly"
-        "times": ["09:00"],            # list of "HH:MM" strings
-        "days_of_week": [0,1,2,3,4,5,6],  # 0=Mon … 6=Sun (used when frequency=weekly)
-        "day_of_month": 1,             # 1–28 (used when frequency=monthly)
-    },
+    "notebook_names":        {},
+    "local_folders":         [],
+    # research计划 sections
+    "target_notebook_id":   None,   # ID of the "research计划" notebook
+    "target_notebook_name": None,
+    "section_names":        {},     # {section_id: section_name}
+    "selected_section_ids": [],     # which sections to include in sync
 }
 
 
@@ -33,12 +26,11 @@ def load_config():
     if os.path.exists(CONFIG_FILE):
         with open(CONFIG_FILE, "r") as f:
             data = json.load(f)
-        # Fill in any missing keys from defaults (handles old config files)
         for k, v in _DEFAULTS.items():
             data.setdefault(k, v)
-        data["schedule"] = {**_DEFAULTS["schedule"], **data.get("schedule", {})}
         return data
-    return dict(_DEFAULTS)
+    return {k: (v.copy() if isinstance(v, (dict, list)) else v)
+            for k, v in _DEFAULTS.items()}
 
 
 def save_config(config):

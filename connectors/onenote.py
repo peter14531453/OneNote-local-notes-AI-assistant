@@ -1,17 +1,15 @@
 """
 OneNote connector — reads notebooks from Microsoft 365 via Microsoft Graph API.
 
-Plain-language explanation of what this file does:
-  1. Logs you in to your Microsoft account (opens a browser window once,
-     then remembers your login for future runs).
-  2. Downloads every page from your OneNote notebooks.
-  3. Extracts the text, creation date, last-edited date, and any
-     Word/PDF attachments from each page.
-  4. Returns a list of note dictionaries ready to be stored in the database.
+Key behaviours:
+  - Authenticates once via device-flow login, then reuses a saved token.
+  - fetch_pages_metadata()  → fast, returns page IDs + dates only (no content download)
+  - fetch_page_content()    → downloads one page's text + attachments
+  - Rate limiting: waits between requests and retries automatically on HTTP 429.
 """
 
 import os
-import json
+import time
 import requests
 import msal
 import fitz          # PyMuPDF — reads PDFs
@@ -26,6 +24,10 @@ from config import (
 
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 
+# Delay between page content downloads to avoid hitting Microsoft's rate limit.
+# At 1 request/sec we stay well within the allowed 2 req/sec.
+_REQUEST_DELAY = 1.0   # seconds
+
 
 # ---------------------------------------------------------------------------
 # Authentication
@@ -34,7 +36,7 @@ GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 def _build_msal_app(cache):
     return msal.PublicClientApplication(
         MICROSOFT_CLIENT_ID,
-        authority=f"https://login.microsoftonline.com/{MICROSOFT_TENANT_ID}",
+        authority="https://login.microsoftonline.com/common",
         token_cache=cache,
     )
 
@@ -42,8 +44,9 @@ def _build_msal_app(cache):
 def get_access_token():
     """
     Returns a valid Microsoft access token.
-    On first run: opens a browser so you can log in.
-    On later runs: uses the saved token automatically.
+    First run: prints a device-flow code to the terminal for you to enter at
+               https://microsoft.com/devicelogin
+    Later runs: uses the saved token automatically — no login needed.
     """
     cache = msal.SerializableTokenCache()
 
@@ -51,7 +54,7 @@ def get_access_token():
         with open(TOKEN_CACHE_FILE, "r") as f:
             cache.deserialize(f.read())
 
-    app = _build_msal_app(cache)
+    app      = _build_msal_app(cache)
     accounts = app.get_accounts()
 
     if accounts:
@@ -60,12 +63,10 @@ def get_access_token():
         result = None
 
     if not result:
-        # First time: ask user to log in via browser
         flow = app.initiate_device_flow(scopes=MICROSOFT_SCOPES)
-        print("\n" + flow["message"])   # prints the URL and code to the terminal
+        print("\n" + flow["message"])
         result = app.acquire_token_by_device_flow(flow)
 
-    # Save token for next time
     os.makedirs(os.path.dirname(TOKEN_CACHE_FILE), exist_ok=True)
     with open(TOKEN_CACHE_FILE, "w") as f:
         f.write(cache.serialize())
@@ -81,13 +82,36 @@ def _headers(token):
 
 
 # ---------------------------------------------------------------------------
-# Graph API helpers
+# HTTP helpers with rate-limit retry
 # ---------------------------------------------------------------------------
 
-def _get(url, token):
-    resp = requests.get(url, headers=_headers(token))
-    resp.raise_for_status()
-    return resp.json()
+def _get(url, token, retries=5):
+    """GET with automatic retry on HTTP 429 (rate limited)."""
+    for attempt in range(retries):
+        resp = requests.get(url, headers=_headers(token))
+        if resp.status_code == 429:
+            wait = int(resp.headers.get("Retry-After", 60))
+            print(f"Rate limited. Waiting {wait}s before retrying… (attempt {attempt+1}/{retries})")
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    raise Exception(f"Failed after {retries} retries: {url}")
+
+
+def _get_raw(url, token, retries=3):
+    """GET raw bytes (for page content and attachments) with retry on 429."""
+    for attempt in range(retries):
+        resp = requests.get(url, headers=_headers(token))
+        if resp.status_code == 429:
+            wait = int(resp.headers.get("Retry-After", 60))
+            print(f"Rate limited. Waiting {wait}s before retrying…")
+            time.sleep(wait)
+            continue
+        if resp.status_code != 200:
+            return None
+        return resp.content
+    return None
 
 
 def _get_all_pages(url, token):
@@ -101,11 +125,10 @@ def _get_all_pages(url, token):
 
 
 # ---------------------------------------------------------------------------
-# Text extraction helpers
+# Text extraction
 # ---------------------------------------------------------------------------
 
 def _html_to_text(html_bytes):
-    """Strips HTML tags, returns clean plain text."""
     soup = BeautifulSoup(html_bytes, "lxml")
     return soup.get_text(separator="\n", strip=True)
 
@@ -127,139 +150,162 @@ def _extract_word_text(content_bytes):
         return ""
 
 
-def _download_attachment(url, token):
-    """Downloads a file attached to a OneNote page."""
-    resp = requests.get(url, headers=_headers(token))
-    if resp.status_code == 200:
-        return resp.content
-    return None
-
-
 def _extract_attachments(html_bytes, token):
-    """
-    Finds Word/PDF attachments embedded in a OneNote page and extracts their text.
-    Returns a combined string of all attachment text.
-    """
-    soup = BeautifulSoup(html_bytes, "lxml")
+    soup  = BeautifulSoup(html_bytes, "lxml")
     texts = []
-
     for obj in soup.find_all("object", attrs={"data-attachment": True}):
         filename = obj.get("data-attachment", "").lower()
-        src = obj.get("data", "")
+        src      = obj.get("data", "")
         if not src:
             continue
-
-        content = _download_attachment(src, token)
+        content = _get_raw(src, token)
         if not content:
             continue
-
         if filename.endswith(".pdf"):
             texts.append(_extract_pdf_text(content))
-        elif filename.endswith(".docx") or filename.endswith(".doc"):
+        elif filename.endswith((".docx", ".doc")):
             texts.append(_extract_word_text(content))
-
     return "\n\n".join(t for t in texts if t.strip())
 
 
 # ---------------------------------------------------------------------------
-# Main sync function
+# Public API
 # ---------------------------------------------------------------------------
 
 def fetch_notebooks():
     """
-    Fetches the list of OneNote notebooks WITHOUT downloading any content.
+    Returns the list of notebooks WITHOUT downloading any content.
     Fast — used to populate the notebook selector in the UI.
 
-    Returns a list of dicts: [{"id": "...", "name": "..."}, ...]
+    Returns: [{"id": "...", "name": "..."}, ...]
     """
     token = get_access_token()
-    raw = _get_all_pages(f"{GRAPH_BASE}/me/onenote/notebooks", token)
+    raw   = _get_all_pages(f"{GRAPH_BASE}/me/onenote/notebooks", token)
     return [{"id": nb["id"], "name": nb["displayName"]} for nb in raw]
 
 
-def fetch_all_notes(progress_callback=None, notebook_ids=None):
+def fetch_target_notebook_sections(target_name="research计划"):
     """
-    Fetches notes from OneNote notebooks.
+    Finds the notebook whose displayName matches target_name and returns its sections.
 
-    Parameters:
-        progress_callback — optional function(message) for UI progress updates
-        notebook_ids      — optional list of notebook IDs to sync.
-                            If None or empty, ALL notebooks are synced.
+    Returns:
+        notebook — {"id": ..., "name": ...}
+        sections — [{"id": ..., "name": ...}, ...]
+    Raises ValueError if the notebook is not found.
+    """
+    token     = get_access_token()
+    notebooks = _get_all_pages(f"{GRAPH_BASE}/me/onenote/notebooks", token)
 
-    Returns a list of dicts, each representing one page:
+    nb = next((n for n in notebooks if n["displayName"] == target_name), None)
+    if nb is None:
+        available = ", ".join(n["displayName"] for n in notebooks)
+        raise ValueError(
+            f'Notebook "{target_name}" not found. '
+            f"Available notebooks: {available}"
+        )
+
+    raw_sections = _get_all_pages(
+        f"{GRAPH_BASE}/me/onenote/notebooks/{nb['id']}/sections", token
+    )
+    sections = [{"id": s["id"], "name": s["displayName"]} for s in raw_sections]
+    notebook = {"id": nb["id"], "name": nb["displayName"]}
+    return notebook, sections
+
+
+def fetch_pages_metadata(notebook_ids=None, section_ids=None, progress_callback=None):
+    """
+    Fetches metadata for every page (title, page_id, dates) WITHOUT
+    downloading page content. This is the fast first step of delta sync.
+
+    Returns a list of lightweight dicts:
     {
-        "title":         page title,
-        "notebook":      notebook name,
-        "section":       section name,
-        "text":          full plain text content,
-        "created_at":    ISO date string,
-        "modified_at":   ISO date string,
-        "onenote_url":   link to open the page in OneNote,
-        "source":        "onenote",
+        "page_id":     unique page ID,
+        "title":       page title,
+        "notebook":    notebook name,
+        "section":     section name,
+        "created_at":  ISO datetime string,
+        "modified_at": ISO datetime string,   <- key field for change detection
+        "onenote_url": web link to the page,
     }
     """
-    token = get_access_token()
-    notes = []
-
-    # Get all notebooks then filter if the caller specified a subset
+    token     = get_access_token()
     notebooks = _get_all_pages(f"{GRAPH_BASE}/me/onenote/notebooks", token)
     if notebook_ids:
         notebooks = [nb for nb in notebooks if nb["id"] in notebook_ids]
 
+    pages_meta = []
+
     for nb in notebooks:
-        nb_name = nb["displayName"]
-        nb_id   = nb["id"]
-
-        # Get sections in this notebook
+        nb_name  = nb["displayName"]
+        if progress_callback:
+            progress_callback(f"Scanning notebook: {nb_name}…")
+        time.sleep(0.3)   # small delay between notebook-level calls
         sections = _get_all_pages(
-            f"{GRAPH_BASE}/me/onenote/notebooks/{nb_id}/sections", token
+            f"{GRAPH_BASE}/me/onenote/notebooks/{nb['id']}/sections", token
         )
-
         for sec in sections:
+            # If caller specified section IDs, skip sections not in the list
+            if section_ids and sec["id"] not in section_ids:
+                continue
             sec_name = sec["displayName"]
-            sec_id   = sec["id"]
-
-            # Get pages in this section
-            pages = _get_all_pages(
-                f"{GRAPH_BASE}/me/onenote/sections/{sec_id}/pages", token
+            if progress_callback:
+                progress_callback(f"Scanning section: {nb_name} → {sec_name}…")
+            time.sleep(0.3)   # small delay between section-level calls
+            pages    = _get_all_pages(
+                f"{GRAPH_BASE}/me/onenote/sections/{sec['id']}/pages", token
             )
-
             for page in pages:
-                page_id    = page["id"]
-                page_title = page.get("title", "Untitled")
-                created_at  = page.get("createdDateTime", "")
-                modified_at = page.get("lastModifiedDateTime", "")
-                onenote_url = page.get("links", {}).get("oneNoteWebUrl", {}).get("href", "")
-
-                if progress_callback:
-                    progress_callback(f"Reading: {nb_name} → {sec_name} → {page_title}")
-
-                # Download page content (HTML)
-                content_resp = requests.get(
-                    f"{GRAPH_BASE}/me/onenote/pages/{page_id}/content",
-                    headers=_headers(token),
-                )
-
-                if content_resp.status_code != 200:
-                    continue
-
-                html_bytes = content_resp.content
-                page_text  = _html_to_text(html_bytes)
-                attachment_text = _extract_attachments(html_bytes, token)
-
-                full_text = page_text
-                if attachment_text:
-                    full_text += "\n\n[Attachments]\n" + attachment_text
-
-                notes.append({
-                    "title":       page_title,
+                pages_meta.append({
+                    "page_id":     page["id"],
+                    "title":       page.get("title", "Untitled"),
                     "notebook":    nb_name,
                     "section":     sec_name,
-                    "text":        full_text,
-                    "created_at":  created_at,
-                    "modified_at": modified_at,
-                    "onenote_url": onenote_url,
-                    "source":      "onenote",
+                    "created_at":  page.get("createdDateTime", ""),
+                    "modified_at": page.get("lastModifiedDateTime", ""),
+                    "onenote_url": page.get("links", {}).get("oneNoteWebUrl", {}).get("href", ""),
                 })
 
-    return notes
+    return pages_meta
+
+
+def fetch_page_content(page_meta, token, progress_callback=None):
+    """
+    Downloads the full text content for a single page.
+    Includes a rate-limit delay before each request.
+
+    Parameters:
+        page_meta — dict from fetch_pages_metadata()
+        token     — access token from get_access_token()
+
+    Returns a complete note dict ready for the database, or None on failure.
+    """
+    if progress_callback:
+        progress_callback(
+            f"Downloading: {page_meta['notebook']} → {page_meta['title']}"
+        )
+
+    time.sleep(_REQUEST_DELAY)   # throttle to avoid 429
+
+    html_bytes = _get_raw(
+        f"{GRAPH_BASE}/me/onenote/pages/{page_meta['page_id']}/content", token
+    )
+    if html_bytes is None:
+        return None
+
+    page_text       = _html_to_text(html_bytes)
+    attachment_text = _extract_attachments(html_bytes, token)
+    full_text       = page_text
+    if attachment_text:
+        full_text += "\n\n[Attachments]\n" + attachment_text
+
+    return {
+        "page_id":     page_meta["page_id"],
+        "title":       page_meta["title"],
+        "notebook":    page_meta["notebook"],
+        "section":     page_meta["section"],
+        "text":        full_text,
+        "created_at":  page_meta["created_at"],
+        "modified_at": page_meta["modified_at"],
+        "onenote_url": page_meta["onenote_url"],
+        "source":      "onenote",
+    }
