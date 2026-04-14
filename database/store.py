@@ -269,12 +269,44 @@ def _meta_to_hit(doc, meta):
 
 def _extract_query_filters(query):
     """
-    Parse natural language query for date and section constraints.
-    Returns {"year": int|None, "month": int|None}.
-    """
-    filters = {"year": None, "month": None}
-    q = query
+    Parse natural language query for:
+      - date range  (year / month)
+      - recency     ("newest", "latest", "most recent", "last")
+      - section     (Chinese section names or quoted section names in the query)
 
+    Returns:
+      {
+        "year":    int | None,
+        "month":   int | None,
+        "recency": bool,        # True → sort by date desc, return most recent
+        "section": str | None,  # substring to match against metadata section field
+      }
+    """
+    filters = {"year": None, "month": None, "recency": False, "section": None}
+    q       = query
+
+    # --- Recency intent ---
+    _RECENCY_RE = re.compile(
+        r'\b(newest|latest|most\s+recent|last|recent)\b'
+        r'|\b(最新|最近|最新的|上次|上一次)\b',
+        re.IGNORECASE,
+    )
+    if _RECENCY_RE.search(q):
+        filters["recency"] = True
+
+    # --- Section name: Chinese text blocks or quoted strings ---
+    # Chinese section names like "paul开会笔记", "实验记录", "实验计划"
+    cjk_tokens = re.findall(r'[\u4e00-\u9fff\w]*[\u4e00-\u9fff][\u4e00-\u9fff\w]*', q)
+    if cjk_tokens:
+        # Use the longest CJK-containing token as the section hint
+        filters["section"] = max(cjk_tokens, key=len)
+
+    # Quoted strings like "paul开会笔记"
+    quoted = re.findall(r'["\u201c\u201d](.*?)["\u201c\u201d]', q)
+    if quoted:
+        filters["section"] = quoted[0]
+
+    # --- Date filters ---
     # Numeric: 2026-04 or 4/2026
     m = re.search(r'\b(\d{4})-(\d{1,2})\b', q)
     if m:
@@ -392,10 +424,21 @@ def search(query, n_results=20):
             seen_chunk_keys.add(key)
             candidates.append(hit)
 
-    # --- Stage 2: metadata-aware date filtering ---
+    # --- Stage 2: metadata-aware filtering ---
     filters = _extract_query_filters(query)
+
+    # Section filter: keep only hits whose section contains the filter string
+    if filters["section"]:
+        sec_filter = filters["section"].lower()
+        section_matched = [h for h in candidates
+                           if sec_filter in h.get("section", "").lower()]
+        if section_matched:
+            candidates = section_matched
+        # If nothing matched the section, keep all candidates (don't drop everything)
+
+    # Date filter
     if filters["year"] or filters["month"]:
-        filtered = []
+        filtered  = []
         unmatched = []
         for hit in candidates:
             dt = _parse_iso(hit.get("created_at", ""))
@@ -408,14 +451,12 @@ def search(query, n_results=20):
                 if filters["month"] and dt.month != filters["month"]:
                     match = False
             else:
-                match = False   # no date → deprioritise for date queries
+                match = False
             (filtered if match else unmatched).append(hit)
 
-        # Use filtered results; if none, fall back with a clear warning marker
         if filtered:
             candidates = filtered
         else:
-            # Nothing matched the date — return all but flag it
             candidates = [{"_no_date_match": True, **h} for h in candidates]
 
     # --- Page-level diversity: best chunk per page first ---
@@ -433,6 +474,14 @@ def search(query, n_results=20):
         if len(diverse) >= n_results:
             break
         diverse.append(hit)
+
+    # --- Recency sort: if user asked for newest/latest, sort by date descending ---
+    if filters["recency"]:
+        def _sort_key(h):
+            dt = _parse_iso(h.get("created_at", "")) or _parse_iso(h.get("modified_at", ""))
+            return dt or datetime.min
+
+        diverse.sort(key=_sort_key, reverse=True)
 
     return diverse[:n_results]
 
